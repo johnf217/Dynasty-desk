@@ -1,4 +1,4 @@
-// Dynasty Desk service worker (v37).
+// Dynasty Desk service worker (v39).
 // Opens the app from this phone's saved copy when the network is slow or gone, and keeps the fonts and artwork
 // that ship with the app. Your MFL data (/api/...) always goes straight to the network and is never stored here.
 //
