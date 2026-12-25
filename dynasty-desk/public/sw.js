@@ -1,4 +1,4 @@
-// Dynasty Desk service worker (v41).
+// Dynasty Desk service worker (v42).
 // Opens the app from this phone's saved copy, every time, without waiting for the network. The newest page is fetched
 // behind it: if it's different, the app shows "New version ready. Reload", and the next open has it anyway.
 // The font, icons and app files are kept too. Your MFL data (/api/...) always goes to the network and is never

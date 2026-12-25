@@ -13,7 +13,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 export const config = { path: "/api/mfl" };
 
 // Shown in the app's footer so you can tell which version of this file is deployed.
-const VERSION = "v41";
+const VERSION = "v42";
 
 const YEAR = process.env.MFL_YEAR || "2026";
 const API_HOST = "https://api.myfantasyleague.com";
@@ -305,6 +305,7 @@ async function liveAll(week, list, fresh = false) {
 // DynastyProcess's public ID table (matched by MFL ID). Kept for a day; photos are optional.
 const IDS_URL = "https://raw.githubusercontent.com/dynastyprocess/data/master/files/db_playerids.csv";
 let idTable = null;
+const photoOf = (map, id) => { const x = map?.get(id); return x ? { ...(x.s ? { sl: x.s } : {}), ...(x.e ? { es: x.e } : {}) } : {}; };
 async function photoIds() {
   if (idTable && Date.now() - idTable.t < 24 * 3600e3) return idTable.map;
   const saved = await blobGet("photo-ids");
@@ -730,6 +731,7 @@ async function setClaims({ league, host, picks }) {
 async function bidHistory({ league, host }) {
   if (!okHost(host)) throw httpError(400, "Unknown league server.");
   allPlayers().catch(() => null); // v36: loads alongside the transactions
+  const photosP = photoIds();
   const t = await mfl(exportUrl(host, "transactions", { L: league, TRANS_TYPE: "BBID_WAIVER" }));
   const bids = [];
   for (const x of arr(t.transactions?.transaction)) {
@@ -738,8 +740,8 @@ async function bidHistory({ league, host }) {
     if (m) bids.push({ id: m[1], amt: +m[2], fid: x.franchise, t: +x.timestamp || 0 });
   }
   bids.sort((a, b) => b.t - a.t);
-  const info = await playersFor([...new Set(bids.map((b) => b.id))]), players = {};
-  for (const [id, p] of Object.entries(info)) players[id] = { name: p.name, pos: p.pos, team: p.team };
+  const info = await playersFor([...new Set(bids.map((b) => b.id))]), players = {}, photos = await photosP;
+  for (const [id, p] of Object.entries(info)) players[id] = { name: p.name, pos: p.pos, team: p.team, ...photoOf(photos, id) };
   return { league, bids: bids.filter((b) => players[b.id]).map((b) => ({ ...b, ...players[b.id] })) };
 }
 
@@ -747,6 +749,7 @@ async function bidHistory({ league, host }) {
 async function rankingsData({ league, host }) {
   if (!okHost(host)) throw httpError(400, "Unknown league server.");
   allPlayers().catch(() => null); // v36: loads alongside the rosters and picks
+  const photosP = photoIds(); // v42: other teams' players have pictures too
   const [ro, fp] = await Promise.all([
     mfl(exportUrl(host, "rosters", { L: league })),
     mfl(exportUrl(host, "futureDraftPicks", { L: league })).catch(() => null),
@@ -755,8 +758,8 @@ async function rankingsData({ league, host }) {
   for (const f of arr(fp?.futureDraftPicks?.franchise))
     picksBy[f.id] = arr(f.futureDraftPick).map((p) => ({ year: +p.year, round: +p.round, from: p.originalPickFor || f.id })).filter((p) => p.year && p.round);
   const teams = arr(ro.rosters?.franchise).map((f) => ({ id: f.id, players: arr(f.player).map((p) => p.id), picks: picksBy[f.id] || [] }));
-  const info = await playersFor([...new Set(teams.flatMap((t) => t.players))], { details: true }), players = {};
-  for (const [id, p] of Object.entries(info)) players[id] = { name: p.name, pos: p.pos, team: p.team, age: p.age ?? null };
+  const info = await playersFor([...new Set(teams.flatMap((t) => t.players))], { details: true }), players = {}, photos = await photosP;
+  for (const [id, p] of Object.entries(info)) players[id] = { name: p.name, pos: p.pos, team: p.team, age: p.age ?? null, ...photoOf(photos, id) };
   return { league, teams, players };
 }
 
@@ -898,6 +901,49 @@ async function proposeTrade({ league, host, to, give, get, note }) {
   throw httpError(502, `MFL didn't accept the offer: ${msg}`);
 }
 
+// ---- v42: notes on who scored when ----
+// record.mjs runs this every five minutes. While an NFL game is on it writes down each starter's points in your
+// matchups, so the win chart can show who swung it even when the app was closed. The rest of the week it only looks at
+// the saved kickoff times and stops there, without asking MFL for anything.
+const flowBlob = (week, league) => `flow-v1-${YEAR}-${week}-${league}`;
+const GAME_MS = 4.25 * H;
+async function kickoffs() {
+  const now = Date.now(), saved = await blobGet(`kicks-${YEAR}`);
+  const on = (k) => k?.t && k.kicks.some((x) => now >= x * 1000 - 5 * 60e3 && now <= x * 1000 + GAME_MS);
+  if (saved && now - saved.t < (on(saved) ? 1 : 6) * H) return on(saved) ? saved : null;
+  const s = await mfl(exportUrl(API_HOST, "nflSchedule", {}), { auth: false, fresh: true });
+  const k = { t: now, week: +s.nflSchedule?.week || 0, kicks: [...new Set(gamesOf(s).map((g) => g.kickoff))] };
+  await blobSet(`kicks-${YEAR}`, k);
+  return on(k) ? k : null;
+}
+export async function recordGames() {
+  const k = await kickoffs();
+  if (!k || !validWeek(String(k.week))) return "No games on.";
+  const my = await mfl(exportUrl(API_HOST, "myleagues", { FRANCHISE_NAMES: "1" }));
+  const list = arr(my.leagues?.league).map((l) => ({ id: l.league_id, fid: l.franchise_id, host: leagueHost(l.url) }));
+  const done = await Promise.allSettled(list.map(async (l) => {
+    const live = await liveFor(l.host, l.id, l.fid, k.week, true);
+    if (!live?.opp || !Object.keys(live.me.players).length) return 0;
+    const key = flowBlob(k.week, l.id), old = await blobGet(key), f = old && old.opp === live.opp.id ? old : { opp: live.opp.id, s: [] }, last = {};
+    for (const [, ch] of f.s) for (const [id, v, secs] of ch) last[id] = [v, secs];
+    const ch = [];
+    for (const side of [live.me, live.opp]) for (const [id, p] of Object.entries(side.players)) {
+      if (!p.starter || p.secs == null || p.secs >= 3600) continue; // not started yet
+      const v = p.score ?? 0, x = last[id];
+      if (!x || x[0] !== v || x[1] !== p.secs) ch.push([id, v, p.secs]);
+    }
+    if (!ch.length) return 0;
+    f.s.push([Date.now(), ch]);
+    await blobSet(key, f);
+    return ch.length;
+  }));
+  return `Week ${k.week}: ${done.map((d) => (d.status === "fulfilled" ? d.value : `failed (${d.reason?.message})`)).join(", ")}`;
+}
+async function flowsFor(week, ids) {
+  const rs = await Promise.all(ids.map((id) => blobGet(flowBlob(week, id))));
+  return { week: +week, flows: Object.fromEntries(ids.map((id, i) => [id, rs[i] || null])) };
+}
+
 async function handle(req, context) {
   const pin = process.env.APP_PIN;
   if (!pin) return json(500, { error: "APP_PIN is not set in Netlify." });
@@ -929,6 +975,10 @@ async function handle(req, context) {
       const [leagues, injuries, sched] = await Promise.all([liveAll(w, list, q.get("fresh") === "1"), injuryMap(w),
         mfl(exportUrl(API_HOST, "nflSchedule", { W: w }), { auth: false }).catch(() => null)]);
       return json(200, { week: +w, at: Date.now(), leagues, injuries, games: sched ? gamesOf(sched) : null });
+    }
+    if (q.get("action") === "flow") {
+      if (!validWeek(w)) return json(400, { error: "Missing week." });
+      return json(200, await flowsFor(String(+w), (q.get("leagues") || "").split(",").filter((x) => /^\d+$/.test(x)).slice(0, 20)));
     }
     if (q.get("action") === "last") return json(200, { last: await lastLoad() });
     if (q.get("type") === "values") {
