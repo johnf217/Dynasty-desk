@@ -8,11 +8,12 @@
 //   MFL_YEAR      optional, defaults to 2026
 
 import { createHash, timingSafeEqual } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 export const config = { path: "/api/mfl" };
 
 // Shown in the app's footer so you can tell which version of this file is deployed.
-const VERSION = "v39";
+const VERSION = "v41";
 
 const YEAR = process.env.MFL_YEAR || "2026";
 const API_HOST = "https://api.myfantasyleague.com";
@@ -24,17 +25,18 @@ let cookie = null; // reused while this function instance stays warm
 
 // ---- Go easy on MFL ----
 // MFL answers 429 ("too many requests") when calls come too fast, so every call goes
-// through one gate: at most 2 at a time, spaced out, with a short wait and one retry on 429.
+// through one gate: at most 3 at a time, spaced out, with a short wait and one retry on 429.
+// (v41: 3 instead of 2. The app now makes well under half the calls it used to, so the total is still much lower.)
 // Read-only exports are also kept for a while (while this instance stays warm), and a saved
 // copy is served if MFL is limiting us.
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let active = 0, nextAt = 0;
 const queue = [];
 async function gate() {
-  while (active >= 2) await new Promise((r) => queue.push(r));
+  while (active >= 3) await new Promise((r) => queue.push(r));
   active++;
   const wait = nextAt - Date.now();
-  nextAt = Math.max(Date.now(), nextAt) + 120;
+  nextAt = Math.max(Date.now(), nextAt) + 100;
   if (wait > 0) await sleep(wait);
 }
 function release() { active--; const w = queue.shift(); if (w) w(); }
@@ -61,6 +63,28 @@ const TTL = { futureDraftPicks: 30 * 60e3, myleagues: 6 * 3600e3, nflSchedule: 9
   leagueStandings: 10 * 60e3, freeAgents: 3 * 60e3, pendingWaivers: 0, transactions: 10 * 60e3,
   weeklyResults: 10 * 60e3, playerScores: 30 * 60e3 }; // v37: game logs
 
+// v41: answer now, refresh after. Data that changes slowly (league settings, rules, projections, the schedule...) is
+// sent from the saved copy straight away even when it's past its time above, as long as it's younger than this. The
+// fresh copy is fetched after the reply has gone out and saved for the next request. The reply says so
+// ("refreshing"), and the app quietly asks again a few seconds later. Scores, rosters and pending claims are not
+// on this list: those are always read from MFL.
+const H = 3600e3;
+const STALE_OK = { myleagues: 30 * 24 * H, league: 24 * H, rules: 30 * 24 * H, projectedScores: 12 * H, players: 7 * 24 * H,
+  injuries: 3 * H, schedule: 24 * H, nflSchedule: 15 * 60e3, leagueStandings: 24 * H, futureDraftPicks: 7 * 24 * H,
+  transactions: 24 * H, weeklyResults: 24 * H, freeAgents: 6 * H, playerScores: 24 * H };
+const REQ = new AsyncLocalStorage(); // what this one request still has to do after its reply
+function later(p) { const r = REQ.getStore(); p = Promise.resolve(p).catch(() => {}); if (r) r.wait.push(p); return p; }
+const refreshing = new Map();
+// Run this once the reply is ready, so it never holds up the reads the reply is waiting for.
+function afterReply(f) { const r = REQ.getStore(); if (r && !r.sent) r.todo.push(f); else later(f()); }
+function refreshLater(url, opts) {
+  const r = REQ.getStore(); if (r) r.stale = true;
+  afterReply(() => {
+    if (!refreshing.has(url)) refreshing.set(url, load1(url, opts).catch(() => {}).finally(() => refreshing.delete(url)));
+    return refreshing.get(url);
+  });
+}
+
 // Netlify Blobs: a small key-value store that survives between requests, so slow-changing MFL data
 // (players, rules, schedule, projections) and the photo ID table don't have to be fetched again on
 // every cold start. Optional: if the package isn't available, everything still works from memory.
@@ -74,7 +98,6 @@ async function blobStore() {
 const blobKey = (s) => createHash("sha256").update(s).digest("hex");
 async function blobGet(key) { const b = await blobStore(); if (!b) return null; try { return await b.get(blobKey(key), { type: "json" }); } catch { return null; } }
 async function blobSet(key, value) { const b = await blobStore(); if (!b) return; try { await b.setJSON(blobKey(key), value); } catch { /* optional */ } }
-const ttlFor = (url) => TTL[new URL(url).searchParams.get("TYPE")] ?? 0;
 
 // MFL returns a single object instead of a one-item list; normalize to arrays.
 const arr = (x) => (x == null ? [] : Array.isArray(x) ? x : [x]);
@@ -173,16 +196,24 @@ function httpError(status, message) {
   return e;
 }
 
+const typeOf = (url) => new URL(url).searchParams.get("TYPE");
+const isDurable = (type) => (TTL[type] ?? 0) >= 5 * 60e3 || type === "nflSchedule";
+// One read from MFL, saved for next time.
+async function load1(url, { auth = true, retry = true } = {}) {
+  const data = await mflRaw(url, { auth, retry }), type = typeOf(url);
+  if (TTL[type]) { const e = { t: Date.now(), v: data }; CACHE.set(url, e); if (isDurable(type)) later(blobSet(url, e)); }
+  return data;
+}
+
 async function mfl(url, { auth = true, retry = true, fresh = false } = {}) {
-  const ttl = fresh ? 0 : ttlFor(url), durable = ttlFor(url) >= 5 * 60e3;
+  const type = typeOf(url), base = TTL[type] ?? 0, ttl = fresh ? 0 : base, durable = isDurable(type);
   let hit = CACHE.get(url);
   if (hit && Date.now() - hit.t < ttl) return hit.v;
-  if (!hit && durable) { hit = await blobGet(url); if (hit) { CACHE.set(url, hit); if (Date.now() - hit.t < ttl) return hit.v; } }
-  try {
-    const data = await mflRaw(url, { auth, retry });
-    if (ttlFor(url)) { const e = { t: Date.now(), v: data }; CACHE.set(url, e); if (durable) await blobSet(url, e); }
-    return data;
-  } catch (e) {
+  // Another instance of this function may have saved a newer copy since.
+  if (durable && !fresh) { const b = await blobGet(url); if (b && (!hit || b.t > hit.t)) { hit = b; CACHE.set(url, b); if (Date.now() - b.t < ttl) return b.v; } }
+  if (hit && !fresh && Date.now() - hit.t < (STALE_OK[type] ?? 0)) { refreshLater(url, { auth, retry }); return hit.v; }
+  try { return await load1(url, { auth, retry }); }
+  catch (e) {
     if (hit && (e.status === 429 || e.status === 502 || e.status === 504)) return hit.v; // MFL busy: use the copy we have
     throw e;
   }
@@ -277,7 +308,11 @@ let idTable = null;
 async function photoIds() {
   if (idTable && Date.now() - idTable.t < 24 * 3600e3) return idTable.map;
   const saved = await blobGet("photo-ids");
-  if (saved && Date.now() - saved.t < 24 * 3600e3) { idTable = { t: saved.t, map: new Map(saved.m) }; return idTable.map; }
+  if (saved) { idTable = { t: saved.t, map: new Map(saved.m) }; if (Date.now() - saved.t < 24 * 3600e3) return idTable.map; }
+  if (idTable) { afterReply(photoIdsNow); return idTable.map; } // v41: yesterday's photo table is fine while today's loads
+  return photoIdsNow();
+}
+async function photoIdsNow() {
   try {
     const res = await fetch(IDS_URL, { signal: AbortSignal.timeout(6000) });
     if (!res.ok) return idTable?.map || null;
@@ -305,26 +340,30 @@ function allPlayers() {
   if (playerDBP) return playerDBP;
   playerDBP = (async () => {
     const saved = await blobGet("players-db-v1");
-    if (saved?.m && Date.now() - saved.t < PLAYERS_TTL) { playerDB = saved; return saved.m; }
-    try {
-      const pl = await mflRaw(exportUrl(API_HOST, "players", { DETAILS: "1" }), { auth: false });
-      const m = {};
-      for (const p of arr(pl.players?.player)) {
-        if (!p?.id) continue;
-        const [last, first] = String(p.name || "").split(", ");
-        m[p.id] = [first ? `${first} ${last}` : String(p.name || ""), p.position || "", p.team || "", p.status === "R" ? 1 : 0, +p.birthdate || 0];
-      }
-      if (Object.keys(m).length < 500) throw httpError(502, "MFL sent a short player list.");
-      playerDB = { t: Date.now(), m };
-      await blobSet("players-db-v1", playerDB);
-      return m;
-    } catch (e) {
-      const old = playerDB || saved;
-      if (old?.m) return old.m; // an older copy beats nothing; names rarely change
-      throw e;
-    }
+    if (saved?.m && (!playerDB || saved.t > playerDB.t)) playerDB = saved;
+    if (playerDB && Date.now() - playerDB.t < PLAYERS_TTL) return playerDB.m;
+    if (playerDB && Date.now() - playerDB.t < STALE_OK.players) { afterReply(loadPlayers); return playerDB.m; } // v41: names rarely change
+    return loadPlayers();
   })().finally(() => { playerDBP = null; });
   return playerDBP;
+}
+async function loadPlayers() {
+  try {
+    const pl = await mflRaw(exportUrl(API_HOST, "players", { DETAILS: "1" }), { auth: false });
+    const m = {};
+    for (const p of arr(pl.players?.player)) {
+      if (!p?.id) continue;
+      const [last, first] = String(p.name || "").split(", ");
+      m[p.id] = [first ? `${first} ${last}` : String(p.name || ""), p.position || "", p.team || "", p.status === "R" ? 1 : 0, +p.birthdate || 0];
+    }
+    if (Object.keys(m).length < 500) throw httpError(502, "MFL sent a short player list.");
+    playerDB = { t: Date.now(), m };
+    later(blobSet("players-db-v1", playerDB));
+    return m;
+  } catch (e) {
+    if (playerDB?.m) return playerDB.m; // an older copy beats nothing; names rarely change
+    throw e;
+  }
 }
 const ageOf = (b) => (+b ? Math.round((Date.now() / 1000 - +b) / 31557600 * 10) / 10 : null);
 // Player info for these MFL ids from the shared list. Ids it doesn't have (a player added in the last few hours)
@@ -463,7 +502,15 @@ async function loadWeek(week, fresh = false) {
 
   const injuries = (await injP) || {};
 
-  return { year: YEAR, week: +wk, current, generated: Date.now(), games, byes, players, injuries, leagues, failed };
+  const out = { year: YEAR, week: +wk, current, generated: Date.now(), games, byes, players, injuries, leagues, failed };
+  if (!week && !failed.length) later(blobSet(`last-load-${userTag()}`, { y: YEAR, v: out }));
+  return out;
+}
+// v41: the last full load, as it was sent. A phone (or browser) that has nothing saved yet asks for this first, so it
+// shows your teams right away while the real load runs.
+async function lastLoad() {
+  const x = await blobGet(`last-load-${userTag()}`);
+  return x?.v && x.y === YEAR && Date.now() - x.v.generated < 14 * 24 * H ? x.v : null;
 }
 
 // Injury designations for the week (Out, Doubtful, Questionable, IR...). Optional: null if MFL doesn't answer.
@@ -515,7 +562,8 @@ async function dynastyValues(qbs, ppr) {
   if (mem && Date.now() - mem.t < VALUES_TTL) return mem.v;
   const saved = await blobGet(key);
   if (saved && Date.now() - saved.t < VALUES_TTL) { CACHE.set(key, saved); return saved.v; }
-  if (valuesInFlight.has(key)) return valuesInFlight.get(key);
+  const older = [mem, saved].filter(Boolean).sort((a, b) => b.t - a.t)[0];
+  if (valuesInFlight.has(key)) return older ? older.v : valuesInFlight.get(key);
   const job = (async () => {
     try {
       const res = await fetch(`https://api.fantasycalc.com/values/current?isDynasty=true&numQbs=${qbs}&ppr=${ppr}`,
@@ -538,7 +586,7 @@ async function dynastyValues(qbs, ppr) {
       if (!Object.keys(v).length) throw httpError(502, "FantasyCalc sent no values.");
       const e = { t: Date.now(), v: { qbs, ppr, at: Date.now(), values: v, picks } };
       CACHE.set(key, e);
-      await blobSet(key, e);
+      later(blobSet(key, e));
       return e.v;
     } catch (err) {
       const old = mem || saved;
@@ -547,6 +595,7 @@ async function dynastyValues(qbs, ppr) {
     } finally { valuesInFlight.delete(key); }
   })();
   valuesInFlight.set(key, job);
+  if (older && Date.now() - older.t < 7 * 24 * H) { later(job); return older.v; } // v41: yesterday's values now, today's next time
   return job;
 }
 
@@ -768,6 +817,21 @@ async function standings({ league, host }) {
 // Every rostered player's points in each finished week (MFL weeklyResults, one call for the season when MFL
 // allows it), each team's starters and bench that week, plus last-weeks projections for the players asked for.
 // Players who were never on a roster get their weekly points straight from MFL (playerScores).
+// Projections for a finished week never change, so each league's are read from MFL once and kept (every player,
+// so the next player card doesn't need another round of calls).
+const PASTP = new Map();
+async function pastProj(host, league, k) {
+  const key = `pp-${YEAR}-${league}-${k}`;
+  if (PASTP.has(key)) return PASTP.get(key);
+  let m = (await blobGet(key))?.m;
+  if (!m) {
+    const ps = await mfl(exportUrl(host, "projectedScores", { L: league, W: String(k) })); m = {};
+    arr(ps.projectedScores?.playerScore).forEach((p) => { const v = numOrNull(p.score); if (p.id && v != null) m[p.id] = v; });
+    if (Object.keys(m).length) later(blobSet(key, { m }));
+  }
+  PASTP.set(key, m);
+  return m;
+}
 async function gameLog({ league, host, week, ids }) {
   if (!okHost(host)) throw httpError(400, "Unknown league server.");
   const past = []; for (let k = 1; k < week && k <= 18; k++) past.push(k);
@@ -799,11 +863,11 @@ async function gameLog({ league, host, week, ids }) {
   }
   const proj = {}, want = ids.filter((id) => /^\d+$/.test(id));
   if (want.length) {
-    await Promise.all(past.slice(-6).map((k) => mfl(exportUrl(host, "projectedScores", { L: league, W: String(k), PLAYERS: want.join(",") }))
-      .then((ps) => arr(ps.projectedScores?.playerScore).forEach((p) => { const v = numOrNull(p.score); if (p.id && v != null) (proj[p.id] ||= {})[k] = v; }), () => null)));
+    await Promise.all(past.map((k) => pastProj(host, league, k)
+      .then((m) => want.forEach((id) => { if (m[id] != null) (proj[id] ||= {})[k] = m[id]; }), () => null)));
     const missing = want.filter((id) => !scores[id]);
     if (missing.length) {
-      await Promise.all(past.slice(-8).map((k) => mfl(exportUrl(host, "playerScores", { L: league, W: String(k), PLAYERS: missing.join(",") }))
+      await Promise.all(past.map((k) => mfl(exportUrl(host, "playerScores", { L: league, W: String(k), PLAYERS: missing.join(",") }))
         .then((ps) => arr(ps.playerScores?.playerScore).forEach((p) => { const v = numOrNull(p.score); if (p.id && v != null) (scores[p.id] ||= {})[k] = v; }), () => null)));
     }
   }
@@ -866,6 +930,7 @@ async function handle(req, context) {
         mfl(exportUrl(API_HOST, "nflSchedule", { W: w }), { auth: false }).catch(() => null)]);
       return json(200, { week: +w, at: Date.now(), leagues, injuries, games: sched ? gamesOf(sched) : null });
     }
+    if (q.get("action") === "last") return json(200, { last: await lastLoad() });
     if (q.get("type") === "values") {
       const qbs = q.get("qbs"), ppr = q.get("ppr");
       if (!["1", "2"].includes(qbs) || !/^\d(\.\d{1,2})?$/.test(ppr || "") || +ppr > 3) return json(400, { error: "qbs must be 1 or 2 and ppr a number like 0.5 or 1." });
@@ -923,7 +988,7 @@ function corsFor(req) {
     "access-control-allow-origin": origin,
     "access-control-allow-methods": "GET, OPTIONS",
     "access-control-allow-headers": "x-app-pin",
-    "access-control-expose-headers": "x-dd-version",
+    "access-control-expose-headers": "x-dd-version, x-dd-refreshing",
     "access-control-max-age": "600",
     vary: "Origin",
   };
@@ -932,7 +997,15 @@ function corsFor(req) {
 export default async (req, context) => {
   const cors = corsFor(req);
   if (req.method === "OPTIONS") return new Response(null, { status: cors ? 204 : 403, headers: cors || {} });
-  const res = await handle(req, context);
+  const run = { stale: false, sent: false, todo: [], wait: [] };
+  const res = await REQ.run(run, () => handle(req, context));
+  REQ.run(run, () => { run.sent = true; for (const f of run.todo) later(f()); });
+  if (run.stale) res.headers.set("x-dd-refreshing", "1"); // part of this came from a saved copy; a fresher one is on its way
+  if (run.wait.length) {
+    // Finish refreshing after the reply is on its way. (Refreshes can start more refreshes, so wait for those too.)
+    const rest = (async () => { for (let i = 0; i < run.wait.length; i++) await run.wait[i]; })();
+    if (typeof context?.waitUntil === "function") context.waitUntil(rest); else await Promise.race([rest, sleep(300)]);
+  }
   if (cors && req.method === "GET") for (const [k, v] of Object.entries(cors)) res.headers.set(k, v);
   return res;
 };
